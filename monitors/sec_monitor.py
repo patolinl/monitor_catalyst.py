@@ -8,7 +8,6 @@ import requests
 
 from db import log_alert
 
-# SEC requires a descriptive User-Agent with contact email
 SEC_USER_AGENT = os.getenv("SEC_USER_AGENT", "BiotechRadarPersonalResearch your_email@example.com")
 HEADERS = {"User-Agent": SEC_USER_AGENT, "Accept-Encoding": "gzip, deflate"}
 
@@ -31,20 +30,33 @@ def load_ticker_cik_map() -> Dict[str, str]:
     return _TICKER_CIK_CACHE
 
 
-def _latest_fact_value(us_gaap: dict, tag_candidates: list) -> Tuple[Optional[float], Optional[str]]:
-    for tag in tag_candidates:
-        if tag in us_gaap:
-            units = us_gaap[tag].get("units", {}).get("USD", [])
-            # Filter to 10-Q / 10-K entries and pick most recent end date
-            valid = [u for u in units if u.get("form") in ("10-Q", "10-K") and u.get("val") is not None]
-            if valid:
-                valid.sort(key=lambda x: (x.get("end", ""), x.get("filed", "")), reverse=True)
-                return float(valid[0]["val"]), valid[0].get("end")
-    return None, None
+def _newest_fact_across_tags(
+    us_gaap: dict, tag_candidates: list, required_end: Optional[str] = None
+) -> Tuple[Optional[float], Optional[str], Optional[str]]:
+    """Evaluates ALL candidate tags and returns (value, end_date, tag_name) for the most recent period."""
+    best = None  # (end_date, priority_rank, filed_date, val, tag)
+    for idx, tag in enumerate(tag_candidates):
+        if tag not in us_gaap:
+            continue
+        units = us_gaap[tag].get("units", {}).get("USD", [])
+        valid = [u for u in units if u.get("form") in ("10-Q", "10-K") and u.get("val") is not None and u.get("end")]
+        if required_end:
+            valid = [u for u in valid if u.get("end") == required_end]
+        if not valid:
+            continue
+        valid.sort(key=lambda x: (x.get("end", ""), x.get("filed", "")), reverse=True)
+        top = valid[0]
+        # Prefer newest end date; on a tie, prefer earlier tag in list (e.g. combined cash+ST inv)
+        candidate = (top.get("end", ""), -idx, top.get("filed", ""), float(top["val"]), tag)
+        if best is None or candidate[:3] > best[:3]:
+            best = candidate
+    if best is None:
+        return None, None, None
+    return best[3], best[0], best[4]
 
 
 def compute_cash_runway(conn: sqlite3.Connection, ticker: str, cik: str) -> int:
-    """Computes total cash + short-term investments vs operating cash burn from SEC XBRL."""
+    """Computes total cash + short-term investments vs operating cash burn from latest SEC XBRL period."""
     url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
     try:
         resp = requests.get(url, headers=HEADERS, timeout=30)
@@ -57,7 +69,7 @@ def compute_cash_runway(conn: sqlite3.Connection, ticker: str, cik: str) -> int:
     finally:
         time.sleep(0.2)
 
-    cash, cash_date = _latest_fact_value(
+    cash, cash_date, cash_tag = _newest_fact_across_tags(
         us_gaap,
         [
             "CashCashEquivalentsAndShortTermInvestments",
@@ -65,23 +77,23 @@ def compute_cash_runway(conn: sqlite3.Connection, ticker: str, cik: str) -> int:
             "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
         ],
     )
-    mkt_sec, _ = _latest_fact_value(
-        us_gaap,
-        [
-            "MarketableSecuritiesCurrent",
-            "ShortTermInvestments",
-            "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
-        ],
-    )
-
-    # Avoid double-counting if combined tag was used
     if cash is None:
         return 0
-    total_cash = cash
-    if "CashCashEquivalentsAndShortTermInvestments" not in us_gaap and mkt_sec:
-        total_cash += mkt_sec
 
-    # Operating cash flow (quarterly/YTD approximation)
+    total_cash = cash
+    if cash_tag != "CashCashEquivalentsAndShortTermInvestments":
+        mkt_sec, _, _ = _newest_fact_across_tags(
+            us_gaap,
+            [
+                "MarketableSecuritiesCurrent",
+                "ShortTermInvestments",
+                "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+            ],
+            required_end=cash_date,
+        )
+        if mkt_sec:
+            total_cash += mkt_sec
+
     ocf_units = us_gaap.get("NetCashProvidedByUsedInOperatingActivities", {}).get("units", {}).get("USD", [])
     ocf_valid = [u for u in ocf_units if u.get("form") in ("10-Q", "10-K") and u.get("start") and u.get("end")]
     if not ocf_valid:
@@ -97,10 +109,9 @@ def compute_cash_runway(conn: sqlite3.Connection, ticker: str, cik: str) -> int:
         months_covered = 3.0
 
     ocf_val = float(latest_ocf["val"])
-    # Negative OCF = cash burn
     if ocf_val >= 0:
         quarterly_burn = 0.0
-        runway_months = 999.0  # Cash-flow positive
+        runway_months = 999.0
     else:
         monthly_burn = abs(ocf_val) / months_covered
         quarterly_burn = monthly_burn * 3.0
@@ -115,7 +126,13 @@ def compute_cash_runway(conn: sqlite3.Connection, ticker: str, cik: str) -> int:
     )
     conn.commit()
 
-    if runway_months < 12.0:
+    # Guard against stale cash vs newer burn mismatch (>180 days apart)
+    try:
+        date_gap = abs((datetime.strptime(latest_ocf["end"], "%Y-%m-%d") - datetime.strptime(cash_date, "%Y-%m-%d")).days)
+    except Exception:
+        date_gap = 0
+
+    if runway_months < 12.0 and date_gap <= 180:
         sev = 5 if runway_months < 6.0 else 4
         log_alert(
             conn,
@@ -131,9 +148,7 @@ def compute_cash_runway(conn: sqlite3.Connection, ticker: str, cik: str) -> int:
 
 
 def _parse_form4_open_market_buys(cik_int: str, accession: str, primary_doc: str) -> list:
-    """Downloads Form 4 XML and extracts open-market purchases ('P'), noting 10b5-1 flag."""
     acc_no_dash = accession.replace("-", "")
-    # Strip XSLT prefix if present (e.g., xslF345X05/form4.xml -> form4.xml)
     raw_doc = primary_doc.split("/")[-1]
     xml_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_no_dash}/{raw_doc}"
     try:
@@ -146,13 +161,12 @@ def _parse_form4_open_market_buys(cik_int: str, accession: str, primary_doc: str
         return []
 
     owner = root.findtext(".//reportingOwner/reportingOwnerId/rptOwnerName", default="Unknown").strip()
-    # Check 10b5-1 checkbox (introduced in 2023 Form 4 schema)
     aff10b5 = root.findtext(".//aff10b5One", default="0").strip().lower() in ("1", "true")
 
     buys = []
     for tx in root.findall(".//nonDerivativeTransaction"):
         code = tx.findtext(".//transactionCoding/transactionCode", default="").strip().upper()
-        if code != "P":  # Open-market purchase only
+        if code != "P":
             continue
         tx_date = tx.findtext(".//transactionDate/value", default="").strip()
         shares_str = tx.findtext(".//transactionAmounts/transactionShares/value", default="0").strip()
@@ -176,7 +190,6 @@ def _parse_form4_open_market_buys(cik_int: str, accession: str, primary_doc: str
 
 
 def run_sec_monitor(conn: sqlite3.Connection, ticker: str) -> int:
-    """Checks recent 8-K, S-3/424B5 dilution, Form 4 opportunistic buys, and XBRL runway."""
     alerts_created = 0
     cik_map = load_ticker_cik_map()
     cik = cik_map.get(ticker.upper())
@@ -229,7 +242,6 @@ def run_sec_monitor(conn: sqlite3.Connection, ticker: str) -> int:
         )
         conn.commit()
 
-        # Dilution alert: S-3 or 424B5
         if form in ("S-3", "S-3ASR", "424B5"):
             log_alert(
                 conn,
@@ -242,7 +254,6 @@ def run_sec_monitor(conn: sqlite3.Connection, ticker: str) -> int:
             )
             alerts_created += 1
 
-        # Material 8-K alert
         elif form == "8-K":
             sev = 4 if any(x in items for x in ("1.01", "8.01", "2.05")) else 2
             log_alert(
@@ -256,7 +267,6 @@ def run_sec_monitor(conn: sqlite3.Connection, ticker: str) -> int:
             )
             alerts_created += 1
 
-        # Opportunistic Form 4 open-market buys
         elif form == "4":
             buys = _parse_form4_open_market_buys(cik_int, acc, pdoc)
             for b in buys:
@@ -269,7 +279,6 @@ def run_sec_monitor(conn: sqlite3.Connection, ticker: str) -> int:
                 )
             conn.commit()
 
-    # Check for opportunistic insider cluster (2+ distinct non-10b5-1 buyers in last 30 days)
     cluster = conn.execute(
         """
         SELECT COUNT(DISTINCT insider_name) as buyers, SUM(shares * price) as total_usd
