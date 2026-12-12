@@ -1,0 +1,42 @@
+name: Daily Biotech Radar
+
+on:
+  schedule:
+    - cron: '0 11 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-radar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies and Run Daily Biotech Radar
+        env:
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          if [ -f "biotech_radar_week1/run_daily.py" ]; then cd biotech_radar_week1; fi
+          pip install -r requirements.txt
+          python run_daily.py
+
+      - name: Commit updated database and Obsidian digest
+        run: |
+          git config user.name "Biotech Radar Bot"
+          git config user.email "bot@users.noreply.github.com"
+          if [ -f "biotech_radar_week1/run_daily.py" ]; then
+            git add biotech_radar_week1/radar.db biotech_radar_week1/digests/
+          else
+            git add radar.db digests/
+          fi
+          git diff --staged --quiet || git commit -m "Daily radar digest $(date +'%Y-%m-%d')"
+          git push
