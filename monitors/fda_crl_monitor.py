@@ -1,81 +1,39 @@
-import sqlite3
-import time
-import requests
+nutes ago in 11s
+1s
+1s
+0s
+6s
+Run if [ -f "biotech_radar_week1/run_daily.py" ]; then cd biotech_radar_week1; fi
+Collecting requests>=2.31.0 (from -r requirements.txt (line 1))
+  Downloading requests-2.34.2-py3-none-any.whl.metadata (4.8 kB)
+Collecting charset_normalizer<4,>=2 (from requests>=2.31.0->-r requirements.txt (line 1))
+  Downloading charset_normalizer-3.5.3-cp311-cp311-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl.metadata (43 kB)
+Collecting idna<4,>=2.5 (from requests>=2.31.0->-r requirements.txt (line 1))
+  Downloading idna-3.22-py3-none-any.whl.metadata (7.2 kB)
+Collecting urllib3<3,>=1.26 (from requests>=2.31.0->-r requirements.txt (line 1))
+  Downloading urllib3-2.8.0-py3-none-any.whl.metadata (7.4 kB)
+Collecting certifi>=2023.5.7 (from requests>=2.31.0->-r requirements.txt (line 1))
+  Downloading certifi-2026.11.20-py3-none-any.whl.metadata (2.5 kB)
+Downloading requests-2.34.2-py3-none-any.whl (73 kB)
+Downloading charset_normalizer-3.5.3-cp311-cp311-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl (263 kB)
+Downloading idna-3.22-py3-none-any.whl (70 kB)
+Downloading urllib3-2.8.0-py3-none-any.whl (135 kB)
+Downloading certifi-2026.11.20-py3-none-any.whl (127 kB)
+Installing collected packages: urllib3, idna, charset_normalizer, certifi, requests
 
-from db import log_alert
+Successfully installed certifi-2026.11.20 charset_normalizer-3.5.3 idna-3.22 requests-2.34.2 urllib3-2.8.0
 
-OPENFDA_CRL_URL = "https://api.fda.gov/transparency/crl.json"
-
-
-def _classify_crl_text(text: str) -> str:
-    lower = (text or "").lower()
-    cmc_hits = sum(1 for kw in ("facility", "inspection", "cgmp", "manufacturing", "chemistry", "cmc", "fill-finish") if kw in lower)
-    clin_hits = sum(1 for kw in ("clinical", "efficacy", "primary endpoint", "mortality", "additional trial", "safety signal") if kw in lower)
-    if cmc_hits > 0 and clin_hits == 0:
-        return "CMC/Facility-Only Candidate"
-    if cmc_hits > 0 and clin_hits > 0:
-        return "Mixed (CMC + Clinical)"
-    if clin_hits > 0:
-        return "Clinical/Efficacy Issue"
-    return "Unclassified (Manual Read Required)"
-
-
-def run_fda_crl_monitor(conn: sqlite3.Connection, ticker: str, fda_company_query: str) -> int:
-    """Queries openFDA Complete Response Letters endpoint for new CRLs matching company."""
-    if not fda_company_query:
-        return 0
-
-    alerts_created = 0
-    params = {
-        "search": f'company_name:"{fda_company_query}" AND letter_type:"COMPLETE RESPONSE"',
-        "limit": 20,
-    }
-    try:
-        resp = requests.get(OPENFDA_CRL_URL, params=params, timeout=30)
-        if resp.status_code == 404:
-            return 0  # openFDA returns 404 when zero matches
-        resp.raise_for_status()
-        results = resp.json().get("results", [])
-    except Exception as exc:
-        print(f"[openFDA CRL] Error for {ticker} ({fda_company_query}): {exc}")
-        return 0
-    finally:
-        time.sleep(0.25)
-
-    for rec in results:
-        file_name = rec.get("file_name") or f"{rec.get('application_number', 'NA')}_{rec.get('letter_date', 'NA')}"
-        exists = conn.execute("SELECT 1 FROM crl_records WHERE file_name = ?", (file_name,)).fetchone()
-        if exists:
-            continue
-
-        app_num = rec.get("application_number", "Unknown")
-        comp_name = rec.get("company_name", fda_company_query)
-        letter_type = rec.get("letter_type", "")
-        letter_date = rec.get("letter_date", "")
-        status = rec.get("approval_status", "Unknown")
-        raw_text = rec.get("text", "") if isinstance(rec.get("text"), str) else ""
-        category = _classify_crl_text(raw_text)
-
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO crl_records (
-                ticker, file_name, application_number, company_name,
-                letter_type, letter_date, approval_status, category_guess
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (ticker, file_name, app_num, comp_name, letter_type, letter_date, status, category),
-        )
-        conn.commit()
-
-        log_alert(
-            conn,
-            ticker,
-            "openFDA_CRL",
-            5,
-            f"FDA CRL Published ({app_num} | {letter_date})",
-            f"Company: {comp_name} | Status: {status} | Initial Triage: {category}. Diff against sponsor press release.",
-            "https://open.fda.gov/crltable/",
-        )
-        alerts_created += 1
-
-    return alerts_created
+[notice] A new release of pip is available: 26.3 -> 26.3.1
+[notice] To update, run: pip install --upgrade pip
+Traceback (most recent call last):
+Scanning 10 tickers...
+  -> ASND (Ascendis Pharma)
+  File "/home/runner/work/monitor_catalyst.py/monitor_catalyst.py/run_daily.py", line 139, in <module>
+    main()
+  File "/home/runner/work/monitor_catalyst.py/monitor_catalyst.py/run_daily.py", line 130, in main
+    total_alerts += run_fda_crl_monitor(conn, ticker, fda_q)
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/monitor_catalyst.py/monitor_catalyst.py/monitors/fda_crl_monitor.py", line 59, in run_fda_crl_monitor
+    conn.execute(
+sqlite3.ProgrammingError: Error binding parameter 3: type 'list' is not supported
+Error: Process completed with exit code 1.
