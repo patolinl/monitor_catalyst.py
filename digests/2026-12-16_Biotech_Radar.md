@@ -2,12 +2,12 @@
 date: 2026-12-16
 tags: [biotech-radar, daily-digest]
 tickers_scanned: 10
-alerts_count: 1
+alerts_count: 2
 ---
 
 # Biotech Radar — 2026-12-16
 
-**Tickers Scanned:** 10 | **New Signals Today:** 1
+**Tickers Scanned:** 10 | **New Signals Today:** 2
 
 ## Priority Alerts (Severity 4–5)
 > [!warning] **ANNX** — New 8-K Filed (Items: 7.01,8.01,9.01) *(Sev 4/5 | SEC_8K)*
@@ -15,7 +15,9 @@ alerts_count: 1
 > [Source Link](https://www.sec.gov/Archives/edgar/data/1528115/000119312526497468/d151981d8k.htm)
 
 ## Watchlist Alerts (Severity 1–3)
-- None today.
+| Ticker | Module | Sev | Signal | Details |
+| :--- | :--- | :---: | :--- | :--- |
+| **KRYS** | SEC_8K | 2 | New 8-K Filed (Items: 7.01,9.01) | 8-K filed on 2026-12-16. Review for licensing deal (1.01), clinical/FDA update (8.01), or restructuring. |
 
 ## Latest XBRL Cash Runway Snapshot
 | Ticker | As Of | Cash + ST Inv ($M) | Est. Qtr Burn ($M) | Runway (Months) |
