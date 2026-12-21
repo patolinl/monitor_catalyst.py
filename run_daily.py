@@ -8,6 +8,7 @@ from db import init_db, get_conn
 from monitors.ctgov_monitor import run_ctgov_monitor
 from monitors.sec_monitor import run_sec_monitor
 from monitors.fda_crl_monitor import run_fda_crl_monitor
+from ai_scorer import score_today_alerts
 
 WATCHLIST_PATH = Path("watchlist.csv")
 DIGEST_DIR = Path("digests")
@@ -16,6 +17,7 @@ DIGEST_DIR = Path("digests")
 def send_ntfy_alert(title: str, message: str, priority: str = "high") -> None:
     topic = os.getenv("NTFY_TOPIC", "").strip()
     if not topic:
+        print("[ntfy] NTFY_TOPIC secret not set. Skipping push.")
         return
     try:
         requests.post(
@@ -34,19 +36,12 @@ def write_obsidian_digest(conn, run_date: str, tickers_count: int) -> Path:
 
     today_alerts = conn.execute(
         """
-        SELECT * FROM alerts
-        WHERE date(observed_at) = date('now')
-        ORDER BY severity DESC, ticker ASC
-        """
-    ).fetchall()
-
-    runways = conn.execute(
-        """
-        SELECT c1.* FROM cash_runway c1
-        INNER JOIN (
-            SELECT ticker, MAX(id) as max_id FROM cash_runway GROUP BY ticker
-        ) c2 ON c1.id = c2.max_id
-        ORDER BY c1.runway_months ASC
+        SELECT a.*, s.pillar_affected, s.direction, s.magnitude,
+               s.action, s.rationale, s.pm_verdict, s.pm_reason, s.next_step
+        FROM alerts a
+        LEFT JOIN ai_scores s ON a.alert_id = s.alert_id
+        WHERE date(a.observed_at) = date('now')
+        ORDER BY COALESCE(s.magnitude, a.severity) DESC, a.ticker ASC
         """
     ).fetchall()
 
@@ -62,51 +57,55 @@ def write_obsidian_digest(conn, run_date: str, tickers_count: int) -> Path:
         "",
         f"**Tickers Scanned:** {tickers_count} | **New Signals Today:** {len(today_alerts)}",
         "",
-        "## Priority Alerts (Severity 4–5)",
+        "## Priority Alerts (Magnitude 4–5)",
     ]
 
-    high_alerts = [a for a in today_alerts if a["severity"] >= 4]
+    high_alerts = [a for a in today_alerts if (a["magnitude"] or a["severity"]) >= 4]
     if not high_alerts:
-        lines.append("> [!info] No high-severity signals today.")
+        lines.append("> [!info] No Severity 4–5 signals today.")
     else:
         for a in high_alerts:
-            callout = "danger" if a["severity"] == 5 else "warning"
-            lines.append(f"> [!{callout}] **{a['ticker']}** — {a['title']} *(Sev {a['severity']}/5 | {a['module']})*")
-            lines.append(f"> {a['details']}")
+            mag = a["magnitude"] or a["severity"]
+            callout = "danger" if mag == 5 or a["action"] == "kill_check" else "warning"
+            lines.append(f"> [!{callout}] **{a['ticker']}** — {a['title']} *(Mag {mag}/5 | {a['module']})*")
+            lines.append(f"> **Raw Signal:** {a['details']}")
+            if a["rationale"]:
+                lines.append(f"> **AI Summary ({a['direction']}):** {a['rationale']}")
+                lines.append(f"> **Skeptical PM (`{a['pm_verdict']}`):** {a['pm_reason']} **Next:** {a['next_step']}")
             if a["url"]:
                 lines.append(f"> [Source Link]({a['url']})")
             lines.append("")
 
-    lines.append("## Watchlist Alerts (Severity 1–3)")
-    low_alerts = [a for a in today_alerts if a["severity"] < 4]
+    lines.append("## Watchlist Alerts (Magnitude 1–3)")
+    low_alerts = [a for a in today_alerts if (a["magnitude"] or a["severity"]) < 4]
     if not low_alerts:
         lines.append("- None today.")
     else:
-        lines.append("| Ticker | Module | Sev | Signal | Details |")
+        lines.append("| Ticker | Module | Mag | Signal | AI Summary |")
         lines.append("| :--- | :--- | :---: | :--- | :--- |")
         for a in low_alerts:
-            lines.append(f"| **{a['ticker']}** | {a['module']} | {a['severity']} | {a['title']} | {a['details']} |")
-
-    lines.append("")
-    lines.append("## Latest XBRL Cash Runway Snapshot")
-    if not runways:
-        lines.append("- No XBRL cash runway records yet.")
-    else:
-        lines.append("| Ticker | As Of | Cash + ST Inv ($M) | Est. Qtr Burn ($M) | Runway (Months) |")
-        lines.append("| :--- | :--- | :---: | :---: | :---: |")
-        for r in runways:
-            runway_str = "CF+" if r["runway_months"] >= 999 else f"{r['runway_months']:.1f}"
+            mag = a["magnitude"] or a["severity"]
             lines.append(
-                f"| **{r['ticker']}** | {r['as_of_date'] or 'N/A'} | "
-                f"${(r['total_cash_usd'] or 0)/1e6:,.1f}M | ${(r['quarterly_burn_usd'] or 0)/1e6:,.1f}M | **{runway_str}** |"
+                f"| **{a['ticker']}** | {a['module']} | {mag} | {a['title']} | {a['rationale'] or a['details']} |"
             )
 
     digest_path.write_text("\n".join(lines), encoding="utf-8")
 
-    # Push notification if any Severity 4-5 alerts fired
-    if high_alerts:
-        summary = "\n".join(f"- {a['ticker']}: {a['title']}" for a in high_alerts[:8])
-        send_ntfy_alert(f"Biotech Radar: {len(high_alerts)} High-Priority Alerts", summary)
+    # Send ntfy push ONLY for non-vetoed Severity/Magnitude 4–5 alerts
+    push_blocks = []
+    for a in high_alerts:
+        if a["pm_verdict"] == "NO_TRADE_VETO":
+            continue
+        mag = a["magnitude"] or a["severity"]
+        summary = a["rationale"] or a["details"]
+        verdict = f" [{a['pm_verdict']}]" if a["pm_verdict"] else ""
+        push_blocks.append(f"{a['ticker']} (Mag {mag}/5){verdict}: {a['title']}\n{summary}")
+
+    if push_blocks:
+        send_ntfy_alert(
+            f"Biotech Radar: {len(push_blocks)} High-Signal Alert(s)",
+            "\n\n".join(push_blocks[:5]),
+        )
 
     return digest_path
 
@@ -129,10 +128,11 @@ def main() -> None:
         total_alerts += run_sec_monitor(conn, ticker)
         total_alerts += run_fda_crl_monitor(conn, ticker, fda_q)
 
+    scored = score_today_alerts(conn)
     run_date = datetime.now().strftime("%Y-%m-%d")
     digest_file = write_obsidian_digest(conn, run_date, len(rows))
     conn.close()
-    print(f"Done. {total_alerts} new alerts logged. Digest saved to: {digest_file}")
+    print(f"Done. {total_alerts} new alerts, {scored} AI-scored. Digest saved to: {digest_file}")
 
 
 if __name__ == "__main__":
